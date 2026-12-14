@@ -18,16 +18,61 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Compile and Sign LyricBridge APK
+        run: |
+          set -e
+          SDK="$ANDROID_HOME"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+          BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+          PLAT=$(ls -d "$SDK/platforms/android-"* | sort -V | tail -n 1)/android.jar
+          echo "Using build-tools: $BT"
+          echo "Using platform: $PLAT"
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+          rm -rf build
+          mkdir -p build/gen build/classes build/dex
+
+          echo "== 1. aapt2 compile =="
+          "$BT/aapt2" compile --dir res -o build/res.zip
+
+          echo "== 2. aapt2 link =="
+          "$BT/aapt2" link -o build/base.apk -I "$PLAT" --manifest AndroidManifest.xml --java build/gen build/res.zip
+
+          echo "== 3. javac =="
+          find src build/gen -name "*.java" > build/sources.txt
+          LIBCP=$(find libs -name "*.jar" 2>/dev/null | paste -sd ":" -)
+          if [ -n "$LIBCP" ]; then
+            CP="$PLAT:$LIBCP"
+          else
+            CP="$PLAT"
+          fi
+          javac -encoding UTF-8 --release 11 -nowarn -classpath "$CP" -d build/classes @build/sources.txt
+
+          echo "== 4. d8 =="
+          CLASS_FILES=$(find build/classes -name "*.class")
+          JAR_FILES=$(find libs -name "*.jar" 2>/dev/null || true)
+          "$BT/d8" --release --lib "$PLAT" --min-api 26 --output build/dex $CLASS_FILES $JAR_FILES
+
+          echo "== 5. pack classes.dex into APK =="
+          cp build/dex/classes*.dex .
+          zip -j build/base.apk classes*.dex
+          rm -f classes*.dex
+
+          echo "== 6. zipalign =="
+          "$BT/zipalign" -f 4 build/base.apk build/aligned.apk
+
+          echo "== 7. keystore + sign =="
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --min-sdk-version 26 --out LyricBridge.apk build/aligned.apk
+          "$BT/apksigner" verify --print-certs LyricBridge.apk | head -n 3
+          ls -lh LyricBridge.apk
 
       - name: Upload Compiled APK
         uses: actions/upload-artifact@v4
         with:
           name: LyricBridge-Patched-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: LyricBridge.apk
