@@ -23,8 +23,14 @@ jobs:
           set -e
           SDK="$ANDROID_HOME"
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
-          BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
-          PLAT=$(ls -d "$SDK/platforms/android-"* | sort -V | tail -n 1)/android.jar
+          BT="$SDK/build-tools/35.0.0"
+          if [ ! -d "$BT" ]; then
+            BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+          fi
+          PLAT="$SDK/platforms/android-35/android.jar"
+          if [ ! -f "$PLAT" ]; then
+            PLAT=$(ls -d "$SDK/platforms/android-"* | sort -V | tail -n 1)/android.jar
+          fi
           echo "Using build-tools: $BT"
           echo "Using platform: $PLAT"
 
@@ -39,13 +45,13 @@ jobs:
 
           echo "== 3. javac =="
           find src build/gen -name "*.java" > build/sources.txt
-          LIBCP=$(find libs -name "*.jar" 2>/dev/null | paste -sd ":" -)
+          LIBCP=$(find libs -name "*.jar" 2>/dev/null | paste -sd ":" - || true)
           if [ -n "$LIBCP" ]; then
             CP="$PLAT:$LIBCP"
           else
             CP="$PLAT"
           fi
-          javac -encoding UTF-8 --release 11 -nowarn -classpath "$CP" -d build/classes @build/sources.txt
+          javac -encoding UTF-8 -source 11 -target 11 -nowarn -classpath "$CP" -d build/classes @build/sources.txt
 
           echo "== 4. d8 =="
           CLASS_FILES=$(find build/classes -name "*.class")
