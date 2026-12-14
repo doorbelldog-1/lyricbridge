@@ -9,22 +9,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.GZIPInputStream;
 
-/**
- * Клиент lrclib.net - открытая база синхронизированных текстов.
- *
- * Порядок поиска:
- *   1. /api/get  - точное совпадение (самый надёжный, есть проверка длительности)
- *   2. /api/search?track_name=&artist_name= - мягкий поиск по полям
- *   3. /api/search?q=<исполнитель> <название> - свободный поиск
- *   4. /api/search?q=<название> - только название
- *
- * Из результатов выбирается тот, у которого есть syncedLyrics и длительность
- * ближе всего к реальной - иначе можно подставить текст другого трека.
- */
 public final class LyricsApi {
 
     private static final int TIMEOUT_MS = 8000;
     private static final String UA = "LyricBridge/1.0 (Android)";
+    private static final String BASE = "https://lrclib.net";
 
     private LyricsApi() {
     }
@@ -33,13 +22,14 @@ public final class LyricsApi {
         if (title == null || title.trim().isEmpty()) {
             return null;
         }
-        String a = artist == null ? "" : artist.trim();
-        String t = title.trim();
+        String rawArtist = artist == null ? "" : artist.trim();
+        String rawTitle = title.trim();
+        String primaryArtist = extractPrimaryArtist(rawArtist);
+        String cleanTitle = cleanTrackTitle(rawTitle);
 
-        // 1. точное совпадение
-        StringBuilder exact = new StringBuilder("https://lrclib.net/api/get?track_name=").append(enc(t));
-        if (!a.isEmpty()) {
-            exact.append("&artist_name=").append(enc(a));
+        StringBuilder exact = new StringBuilder(BASE).append("/api/get?track_name=").append(enc(cleanTitle));
+        if (!primaryArtist.isEmpty()) {
+            exact.append("&artist_name=").append(enc(primaryArtist));
         }
         if (durationSec > 0) {
             exact.append("&duration=").append(durationSec);
@@ -52,25 +42,56 @@ public final class LyricsApi {
             }
         }
 
-        // 2. поиск по полям
-        String byFields = pickBest(
-                get("https://lrclib.net/api/search?track_name=" + enc(t)
-                        + (a.isEmpty() ? "" : "&artist_name=" + enc(a))), t, a, durationSec);
-        if (byFields != null) {
-            return byFields;
-        }
-
-        // 3. свободный поиск по исполнителю и названию
-        if (!a.isEmpty()) {
-            String q1 = pickBest(
-                    get("https://lrclib.net/api/search?q=" + enc(a + " " + t)), t, a, durationSec);
-            if (q1 != null) {
-                return q1;
+        if (!primaryArtist.isEmpty()) {
+            String b2 = get(BASE + "/api/search?track_name=" + enc(cleanTitle)
+                    + "&artist_name=" + enc(primaryArtist));
+            String res2 = pickBest(b2, cleanTitle, rawArtist, durationSec, 15, false);
+            if (res2 != null) {
+                return res2;
             }
         }
 
-        // 4. только название
-        return pickBest(get("https://lrclib.net/api/search?q=" + enc(t)), t, a, durationSec);
+        if (!primaryArtist.isEmpty()) {
+            String b3 = get(BASE + "/api/search?q=" + enc(primaryArtist + " " + cleanTitle));
+            String res3 = pickBest(b3, cleanTitle, rawArtist, durationSec, 25, false);
+            if (res3 != null) {
+                return res3;
+            }
+        }
+
+        String b4 = get(BASE + "/api/search?q=" + enc(cleanTitle));
+        String res4 = pickBest(b4, cleanTitle, rawArtist, durationSec, 15, false);
+        if (res4 != null) {
+            return res4;
+        }
+
+        return pickBest(b4, cleanTitle, rawArtist, durationSec, 6, true);
+    }
+
+    static String extractPrimaryArtist(String artist) {
+        if (artist == null) {
+            return "";
+        }
+        String a = artist.trim();
+        int comma = a.indexOf(',');
+        if (comma > 0) {
+            a = a.substring(0, comma).trim();
+        }
+        int feat = a.toLowerCase().indexOf(" feat");
+        if (feat > 0) {
+            a = a.substring(0, feat).trim();
+        }
+        return a;
+    }
+
+    static String cleanTrackTitle(String title) {
+        if (title == null) {
+            return "";
+        }
+        String t = title.trim();
+        t = t.replaceAll("(?i)\\s*[\\(\\[](feat\\.?|ft\\.?|with)\\s+[^\\)\\]]+[\\)\\]]", "");
+        t = t.replaceAll("(?i)\\s+-\\s+(remaster(ed)?|explicit|clean|single|album|bonus|radio|edit|version).*$", "");
+        return t.trim();
     }
 
     private static String enc(String s) {
@@ -114,26 +135,24 @@ public final class LyricsApi {
         }
     }
 
-    /** Сырые JSON-объекты по произвольному поисковому запросу. */
     static List<String> searchObjectsRaw(String query) {
         List<String> out = new ArrayList<>();
-        String body = get("https://lrclib.net/api/search?q=" + enc(query == null ? "" : query.trim()));
+        String body = get(BASE + "/api/search?q=" + enc(query == null ? "" : query.trim()));
         if (body != null) {
             out.addAll(splitObjects(body));
         }
         return out;
     }
 
-    /** Сырые JSON-объекты из поиска lrclib (для ручного выбора текста). */
     static List<String> searchObjects(String artist, String title) {
         List<String> out = new ArrayList<>();
         String q = (artist == null ? "" : artist) + " " + (title == null ? "" : title);
-        String body = get("https://lrclib.net/api/search?q=" + enc(q.trim()));
+        String body = get(BASE + "/api/search?q=" + enc(q.trim()));
         if (body != null) {
             out.addAll(splitObjects(body));
         }
         if (out.isEmpty()) {
-            String b2 = get("https://lrclib.net/api/search?track_name=" + enc(title == null ? "" : title)
+            String b2 = get(BASE + "/api/search?track_name=" + enc(title == null ? "" : title)
                     + (artist == null || artist.isEmpty() ? "" : "&artist_name=" + enc(artist)));
             if (b2 != null) {
                 out.addAll(splitObjects(b2));
@@ -142,7 +161,6 @@ public final class LyricsApi {
         return out;
     }
 
-    /** Разбивает JSON-массив на отдельные объекты (с учётом строк и экранирования). */
     static List<String> splitObjects(String arr) {
         List<String> out = new ArrayList<>();
         if (arr == null) {
@@ -182,7 +200,6 @@ public final class LyricsApi {
         return out;
     }
 
-    /** Приводит строку к сравнимому виду: только буквы и цифры в нижнем регистре. */
     static String norm(String s) {
         if (s == null) {
             return "";
@@ -210,15 +227,29 @@ public final class LyricsApi {
         return x.length() >= 4 && y.length() >= 4 && (x.contains(y) || y.contains(x));
     }
 
-    /**
-     * Выбирает текст только у ТОЙ ЖЕ песни.
-     *
-     * Принимаем вариант, если совпало название (с точностью до пунктуации) ИЛИ
-     * длительность отличается не больше чем на 3 секунды. Иначе - отказ.
-     * Лучше показать "не найдено", чем слова другой песни: в базе полно
-     * одноимённых треков и разных изданий.
-     */
+    static boolean artistMatches(String candidateArtist, String wantArtist) {
+        if (wantArtist == null || wantArtist.trim().isEmpty()) {
+            return true;
+        }
+        if (candidateArtist == null || candidateArtist.trim().isEmpty()) {
+            return false;
+        }
+        if (titleMatches(candidateArtist, wantArtist)) {
+            return true;
+        }
+        for (String p : wantArtist.split(",")) {
+            if (titleMatches(candidateArtist, p.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static String pickBest(String body, String wantTitle, String wantArtist, long wantSec) {
+        return pickBest(body, wantTitle, wantArtist, wantSec, 15, false);
+    }
+
+    static String pickBest(String body, String wantTitle, String wantArtist, long wantSec, long maxDiffSec, boolean allowAnyArtist) {
         List<String> objs = splitObjects(body);
         String best = null;
         long bestDiff = Long.MAX_VALUE;
@@ -232,14 +263,9 @@ public final class LyricsApi {
             double dur = jsonNumber(o, "duration");
 
             boolean sameTitle = titleMatches(trackName, wantTitle);
-            boolean sameArtist = wantArtist != null && !wantArtist.isEmpty()
-                    && titleMatches(artistName, wantArtist);
-            boolean sameLen = wantSec > 0 && dur > 0 && Math.abs(Math.round(dur) - wantSec) <= 5;
+            boolean sameArtist = allowAnyArtist || artistMatches(artistName, wantArtist);
+            boolean durationOk = wantSec <= 0 || dur <= 0 || Math.abs(Math.round(dur) - wantSec) <= maxDiffSec;
 
-            // Строгое совпадение по трём параметрам: название + исполнитель +
-            // длительность. Если плеер не сообщил длительность, проверяем
-            // только название и исполнителя - иначе текст не нашёлся бы никогда.
-            boolean durationOk = wantSec <= 0 || sameLen;
             if (!sameTitle || !sameArtist || !durationOk) {
                 continue;
             }
@@ -286,7 +312,6 @@ public final class LyricsApi {
         }
     }
 
-    /** Достаёт строковое поле из JSON без внешних зависимостей. */
     static String jsonString(String json, String key) {
         String pat = "\"" + key + "\"";
         int k = json.indexOf(pat);
