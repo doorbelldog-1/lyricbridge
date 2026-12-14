@@ -7,11 +7,13 @@ import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -141,17 +143,65 @@ public class MediaListener extends NotificationListenerService
         } catch (Throwable ignored) {
         }
         createChannel();
+        postNotification(null);
         bindSessions();
         handler.postDelayed(ticker, 300);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        connected = true;
+        instance = this;
+        postNotification(null);
+        if (controller == null) {
+            bindSessions();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        Log.i(TAG, "onTaskRemoved -> requesting rebind & keeping alive");
+        try {
+            requestRebind(new ComponentName(this, MediaListener.class));
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (ShizukuHelper.available() && ShizukuHelper.hasPermission()) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ShizukuHelper.bindSelf(MediaListener.this);
+                    }
+                }, "shizuku-rebind-task").start();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent restart = new Intent(getApplicationContext(), MediaListener.class);
+            restart.setPackage(getPackageName());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                getApplicationContext().startForegroundService(restart);
+            } else {
+                getApplicationContext().startService(restart);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void bindSessions() {
         try {
             ComponentName cn = new ComponentName(this, MediaListener.class);
             sessionManager = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+            try {
+                sessionManager.removeOnActiveSessionsChangedListener(this);
+            } catch (Throwable ignored) {
+            }
             sessionManager.addOnActiveSessionsChangedListener(this, cn);
             List<MediaController> list = sessionManager.getActiveSessions(cn);
             Log.i(TAG, "bindSessions ok, sessions=" + (list == null ? -1 : list.size()));
+            connected = true;
             onActiveSessionsChanged(list);
         } catch (Throwable t) {
             Log.w(TAG, "bindSessions: нет доступа к уведомлениям?", t);
@@ -179,7 +229,30 @@ public class MediaListener extends NotificationListenerService
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        connected = true;
+        instance = this;
         bindSessions();
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        Log.w(TAG, "onListenerDisconnected -> auto requestRebind");
+        try {
+            requestRebind(new ComponentName(this, MediaListener.class));
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (ShizukuHelper.available() && ShizukuHelper.hasPermission()) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ShizukuHelper.bindSelf(MediaListener.this);
+                    }
+                }, "shizuku-rebind-disc").start();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -265,7 +338,7 @@ public class MediaListener extends NotificationListenerService
         String key = a + "\u0000" + t;
         boolean newTrack = !key.equals(trackKey);
 
-        // Obложку обновляем на КАЖДОМ апдейте метаданных: Tidal присылает
+        // Обложку обновляем на КАЖДОМ апдейте метаданных: Tidal присылает
         // картинку отдельным сообщением, где название не меняется, и ранний
         // return ниже её выбрасывал - из-за этого обложка отставала на трек.
         String uri = str(md, MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
@@ -386,7 +459,7 @@ public class MediaListener extends NotificationListenerService
             @Override
             public void run() {
                 // 1) закреплённый пользователем текст, 2) текст из плеера,
-                // 3) кэш, 4) провайдеры по порядку.
+                // 3) кэш, 4) наш улучшенный LyricsApi + остальные провайдеры.
                 String raw = Store.assigned(MediaListener.this, fa, ft);
                 if (raw == null && session != null && !session.trim().isEmpty()) {
                     raw = session;
@@ -395,10 +468,13 @@ public class MediaListener extends NotificationListenerService
                     raw = readCache(fa, ft, fsec);
                 }
                 if (raw == null) {
+                    raw = LyricsApi.fetch(fa, ft, fsec);
+                }
+                if (raw == null) {
                     raw = Providers.resolve(MediaListener.this, fa, ft, fsec, null);
-                    if (raw != null) {
-                        writeCache(fa, ft, fsec, raw);
-                    }
+                }
+                if (raw != null && !raw.trim().isEmpty()) {
+                    writeCache(fa, ft, fsec, raw);
                 }
                 List<Lrc.Line> parsed = Lrc.parse(raw);
                 // ColorOS при индексе 0 показывает название песни, а не строку
@@ -427,7 +503,7 @@ public class MediaListener extends NotificationListenerService
                         List<Lrc.Line> stubParsed = Lrc.parse(stub);
                         lines = stubParsed.isEmpty() ? null : stubParsed;
                         lrcRaw = stubParsed.isEmpty() ? null : stub;
-                        status = "\u0422\u0435\u043a\u0441\u0442 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d";
+                        status = "\u0422\u0435\u043a\u0441\u0442 \u043d\u0430\u0439\u0434\u0435\u043d \u043d\u0435 \u0431\u044b\u043b";
                     } else {
                         lines = parsed.isEmpty() ? null : parsed;
                         lrcRaw = parsed.isEmpty() ? null : raw;
@@ -490,7 +566,8 @@ public class MediaListener extends NotificationListenerService
         return null;
     }
 
-    private static String str(MediaMetadata md, String key) {        CharSequence cs = md.getText(key);
+    private static String str(MediaMetadata md, String key) {
+        CharSequence cs = md.getText(key);
         return cs == null ? "" : cs.toString().trim();
     }
 
@@ -581,9 +658,6 @@ public class MediaListener extends NotificationListenerService
         return getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("proxy", true);
     }
 
-    /** Создаёт медиасессию-двойник и пробрасывает управление реальному плееру. */
-
-    
     // ---- управление из интерфейса приложения ----
 
     public static boolean isPlaying() {
@@ -593,7 +667,7 @@ public class MediaListener extends NotificationListenerService
         }
         try {
             android.media.session.PlaybackState ps = l.controller.getPlaybackState();
-            return ps != null && ps.getState() == android.media.session.PlaybackState.STATE_PLAYING;
+            return ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
         } catch (Throwable t) {
             return false;
         }
@@ -1091,8 +1165,16 @@ public class MediaListener extends NotificationListenerService
             // Держим процесс в foreground: иначе ColorOS выгружает приложение,
             // служба отваливается и текст на локскрине пропадает.
             try {
-                startForeground(NOTIF_ID, n);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIF_ID, n);
+                }
             } catch (Throwable ignored) {
+                try {
+                    startForeground(NOTIF_ID, n);
+                } catch (Throwable ignored2) {
+                }
             }
             posted = true;
         } catch (Throwable t) {
@@ -1102,6 +1184,7 @@ public class MediaListener extends NotificationListenerService
 
     @Override
     public void onDestroy() {
+        connected = false;
         handler.removeCallbacksAndMessages(null);
         if (sessionManager != null) {
             try {
@@ -1124,6 +1207,10 @@ public class MediaListener extends NotificationListenerService
             proxy = null;
         }
         stopSilentAudio();
+        try {
+            requestRebind(new ComponentName(this, MediaListener.class));
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
     }
 }
